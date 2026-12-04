@@ -40,36 +40,44 @@ public final class Motion {
     public static int verticalShift(int[] prev, int[] cur) {
         if (prev == null || cur == null || prev.length != cur.length) return Integer.MIN_VALUE;
         int h = cur.length / BANDS;
-        int maxShift = h * 6 / 10;
-        int minOverlap = h * 4 / 10;
-        double err0 = rowError(prev, cur, h, 0, minOverlap);
-        if (err0 < 1.5) return Integer.MIN_VALUE;                // nada se movió
+        // Filas que no cambiaron (barras fijas del navegador, zonas lisas) no dicen nada del movimiento.
+        boolean[] still = new boolean[h];
+        int moving = 0;
+        for (int y = 0; y < h; y++) {
+            int e = 0;
+            for (int k = 0; k < BANDS; k++) e += Math.abs(cur[y * BANDS + k] - prev[y * BANDS + k]);
+            still[y] = e <= 2 * BANDS;
+            if (!still[y]) moving++;
+        }
+        if (moving < h / 10) return Integer.MIN_VALUE;           // casi nada se movió
 
+        int maxShift = h * 6 / 10;
+        double err0 = rowError(prev, cur, h, 0, still);
         int best = 0;
         double bestErr = Double.MAX_VALUE;
         for (int s = -maxShift; s <= maxShift; s++) {
-            double e = rowError(prev, cur, h, s, minOverlap);
+            if (s == 0) continue;
+            double e = rowError(prev, cur, h, s, still);
             if (e < bestErr) { bestErr = e; best = s; }
         }
         // Aceptar solo si el desplazamiento explica bien el cambio.
-        if (best == 0 || bestErr > 6.0 || bestErr > err0 * 0.5) return Integer.MIN_VALUE;
+        if (bestErr > 6.0 || bestErr > err0 * 0.5) return Integer.MIN_VALUE;
         return best;
     }
 
-    /** Error promedio comparando cur[y] con prev[y + s]. */
-    private static double rowError(int[] prev, int[] cur, int h, int s, int minOverlap) {
+    /** Error promedio comparando cur[y] con prev[y + s], sin contar las filas que no cambiaron. */
+    private static double rowError(int[] prev, int[] cur, int h, int s, boolean[] still) {
         int y0 = Math.max(0, -s), y1 = Math.min(h, h - s);
-        if (y1 - y0 < minOverlap) return Double.MAX_VALUE;
         long sum = 0;
         int n = 0;
         for (int y = y0; y < y1; y++) {
-            int a = y * BANDS, b = (y + s) * BANDS;
-            for (int k = 0; k < BANDS; k++) {
-                sum += Math.abs(cur[a + k] - prev[b + k]);
-                n++;
-            }
+            if (still[y] || still[y + s]) continue;
+            int ia = y * BANDS, ib = (y + s) * BANDS;
+            for (int k = 0; k < BANDS; k++) sum += Math.abs(cur[ia + k] - prev[ib + k]);
+            n++;
         }
-        return n == 0 ? Double.MAX_VALUE : (double) sum / n;
+        if (n < h / 12) return Double.MAX_VALUE;                 // muy poca coincidencia para decidir
+        return (double) sum / (n * BANDS);
     }
 
     /** Acceso al brillo de un píxel (0..255). */

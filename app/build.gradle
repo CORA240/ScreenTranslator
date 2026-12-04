@@ -10,8 +10,8 @@ android {
         applicationId 'com.screentranslator.app'
         minSdk 30          // Android 11+: captura de pantalla desde el servicio de accesibilidad
         targetSdk 34
-        versionCode 8
-        versionName '2.6'
+        versionCode 9
+        versionName '2.7'
     }
 
     signingConfigs {

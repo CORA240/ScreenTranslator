@@ -598,6 +598,14 @@ public class TranslatorService extends AccessibilityService {
         // Posición de scroll que corresponde a ESTE cuadro.
         final float frameScroll = scrollAt + (eventsActive ? 0 : shiftPx);
 
+        if (clean && shiftRows != Integer.MIN_VALUE && Math.abs(shiftPx) > bmp.getHeight() * 0.12f) {
+            // Desplazamiento rápido: solo mover las etiquetas (sin OCR) para seguir el ritmo;
+            // al frenar, ref == null hace que se traduzca lo nuevo.
+            prev = sig;
+            ref = null;
+            changeAt = now;
+            return;
+        }
         if (clean) {
             // Android 14+: la captura no incluye nuestra capa → se puede traducir mientras se mueve.
             if (ref != null && !scrolling) {
