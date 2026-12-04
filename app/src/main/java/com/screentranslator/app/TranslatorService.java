@@ -69,6 +69,8 @@ public class TranslatorService extends AccessibilityService {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService pool = Executors.newFixedThreadPool(6);
+    private final ExecutorService ocrExec = Executors.newSingleThreadExecutor();   // OCR + traducción
+    private volatile boolean ocrBusy;
 
     private WindowManager wm;
     private TextView bubble;
@@ -132,9 +134,9 @@ public class TranslatorService extends AccessibilityService {
             try { wm.removeView(bubble); } catch (Exception ignored) {}
             bubble = null;
             // Liberar OCR y modelos de memoria mientras está apagado.
-            worker.execute(() -> {
+            ocrExec.execute(() -> {
                 if (recognizer != null) { recognizer.close(); recognizer = null; }
-            pixBuf = null;
+                pixBuf = null;
                 translator.close();
             });
         }
@@ -145,13 +147,16 @@ public class TranslatorService extends AccessibilityService {
         // La app avisa cuánto se desplazó: mover las traducciones al instante, sin esperar captura.
         if (!live || event.getEventType() != AccessibilityEvent.TYPE_VIEW_SCROLLED) return;
         if (getPackageName().contentEquals(String.valueOf(event.getPackageName()))) return;
+        lastActivity = System.currentTimeMillis();
         int dy = event.getScrollDeltaY();
-        if (dy == -1 || dy == 0) return;
-        scrollPos += dy;
-        lastScrollEvt = System.currentTimeMillis();
-        lastActivity = lastScrollEvt;
-        applyScroll();
-        if (!inFlight) scheduleNext(0);           // capturar ya para traducir lo que va entrando
+        if (dy != -1 && dy != 0) {
+            scrollPos += dy;
+            lastScrollEvt = lastActivity;
+            applyScroll();
+        }
+        // Aunque no diga cuánto (navegadores), avisa que empezó a moverse: capturar ya,
+        // sin esperar el intervalo lento de ahorro de batería.
+        if (!inFlight) scheduleNext(0);
     }
 
     // ---- seguimiento del scroll (hilo principal)
@@ -176,6 +181,7 @@ public class TranslatorService extends AccessibilityService {
             bubble = null;
         }
         worker.shutdownNow();
+        ocrExec.shutdownNow();
         pool.shutdownNow();
         if (recognizer != null) recognizer.close();
         if (translator != null) translator.close();
@@ -368,9 +374,11 @@ public class TranslatorService extends AccessibilityService {
         labelsScroll = 0;
         worker.execute(() -> {
             resetState();
-            if (recognizer == null) {
-                recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-            }
+            ocrExec.execute(() -> {
+                if (recognizer == null) {
+                    recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+                }
+            });
             if (Prefs.ENGINE_OFFLINE.equals(Prefs.engine(this))) {
                 toast("Preparando traductor sin conexión (la primera vez descarga ~30 MB)…");
                 try {
@@ -409,7 +417,7 @@ public class TranslatorService extends AccessibilityService {
             return -1;
         }
         if (idle < 1500) return 340;            // desplazándose: lo más rápido que permite Android
-        if (idle > IDLE_SLOWER_MS) return 1500;
+        if (idle > IDLE_SLOWER_MS) return 1000;
         if (idle > IDLE_SLOW_MS) return 800;
         return INTERVAL_MS;
     }
@@ -492,7 +500,9 @@ public class TranslatorService extends AccessibilityService {
                     hw.recycle();
                 }
                 hb.close();
-                if (bmp != null && gen == generation) process(bmp, clean, offX, offY, gen, scrollAt);
+                if (bmp != null && gen == generation && process(bmp, clean, offX, offY, gen, scrollAt)) {
+                    bmp = null;   // el OCR (en otro hilo) se quedó con la imagen y la libera al terminar
+                }
             } catch (Exception e) {
                 // Captura u OCR fallidos: se reintenta en el siguiente ciclo.
             } finally {
@@ -576,7 +586,8 @@ public class TranslatorService extends AccessibilityService {
         return Motion.rowProfile(px, w, h);
     }
 
-    private void process(Bitmap bmp, boolean clean, int offX, int offY, int gen, float scrollAt) throws Exception {
+    /** @return true si la imagen pasó al hilo de OCR (que la libera al terminar). */
+    private boolean process(Bitmap bmp, boolean clean, int offX, int offY, int gen, float scrollAt) throws Exception {
         long now = System.currentTimeMillis();
         int[] sig = signature(bmp);
 
@@ -604,7 +615,7 @@ public class TranslatorService extends AccessibilityService {
             prev = sig;
             ref = null;
             changeAt = now;
-            return;
+            return false;
         }
         if (clean) {
             // Android 14+: la captura no incluye nuestra capa → se puede traducir mientras se mueve.
@@ -612,7 +623,7 @@ public class TranslatorService extends AccessibilityService {
                 boolean[] mask = textMask;
                 float outside = diff(sig, ref, mask, 1);
                 float under = diff(sig, ref, mask, 2);
-                if (outside < changeThreshold() && under < TEXT_CHANGE_T) { prev = sig; return; }
+                if (outside < changeThreshold() && under < TEXT_CHANGE_T) { prev = sig; return false; }
                 ref = null;
                 changeAt = now;
                 lastActivity = now;
@@ -623,10 +634,10 @@ public class TranslatorService extends AccessibilityService {
                 boolean stable = diff(sig, prev, null, 0) < STABLE_T;
                 boolean forced = now - changeAt > FORCE_AFTER_MS;
                 prev = sig;
-                if (!stable && !forced) return;
+                if (!stable && !forced) return false;
             } else if (!scrolling) {
                 prev = sig;
-                return;
+                return false;
             }
             prev = sig;
         } else {
@@ -635,20 +646,40 @@ public class TranslatorService extends AccessibilityService {
                 boolean[] mask = textMask;
                 float outside = diff(sig, ref, mask, 1);
                 prev = sig;
-                if (outside < changeThreshold()) return;
+                if (outside < changeThreshold()) return false;
                 ref = null;
                 changeAt = now;
                 lastActivity = now;
                 hideLabels();
-                return;
+                return false;
             }
             boolean stable = diff(sig, prev, null, 0) < STABLE_T;
             boolean forced = now - changeAt > FORCE_AFTER_MS;
             prev = sig;
-            if (!stable && !forced) return;
-            if (overlayShown) { hideLabels(); return; }
+            if (!stable && !forced) return false;
+            if (overlayShown) { hideLabels(); return false; }
         }
 
+        // ---- OCR y traducción en otro hilo: mientras tanto se sigue capturando y moviendo
+        // las etiquetas con el desplazamiento (antes todo esperaba al OCR y a Google).
+        if (ocrBusy) return false;         // aún traduce el cuadro anterior; ref sigue null → se reintenta
+        ocrBusy = true;
+        final boolean scrollingNow = scrolling;
+        ocrExec.execute(() -> {
+            try {
+                if (gen == generation) recognizeAndShow(bmp, clean, offX, offY, gen, scrollingNow, sig, frameScroll);
+            } catch (Exception ignored) {
+                // OCR o traducción fallidos: se reintenta con el siguiente cuadro.
+            } finally {
+                bmp.recycle();
+                ocrBusy = false;
+            }
+        });
+        return true;
+    }
+
+    private void recognizeAndShow(Bitmap bmp, boolean clean, int offX, int offY, int gen,
+                                  boolean scrolling, int[] sig, float frameScroll) throws Exception {
         // ---- OCR (un poco menos de ampliación mientras se desplaza, para responder más rápido)
         float up = bmp.getWidth() < 1440 ? (scrolling ? 1.25f : 1.5f) : 1f;
         Bitmap ocrBmp = up > 1f
@@ -753,9 +784,13 @@ public class TranslatorService extends AccessibilityService {
             int y1 = Math.min(gridH - 1, (int) ((r.bottom - offY) * sy));
             for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) mask[y * GRID_W + x] = true;
         }
-        textMask = mask;
-        ref = sig;
-        overlayShown = !outRects.isEmpty();
+        boolean shown = !outRects.isEmpty();
+        worker.execute(() -> {             // el estado de detección es del hilo "worker"
+            if (gen != generation) return;
+            textMask = mask;
+            ref = sig;
+            overlayShown = shown;
+        });
         main.post(() -> { if (gen == generation) showLabels(outRects, outTexts, frameScroll); });
     }
 
